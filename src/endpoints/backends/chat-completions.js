@@ -227,7 +227,7 @@ async function sendClaudeRequest(request, response) {
         const useWebSearch = /^claude-(3-5|3-7|opus-4|sonnet-4|haiku-4-5|opus-4-5|opus-4-6)/.test(request.body.model) && Boolean(request.body.enable_web_search);
         const isLimitedSampling = /^claude-(opus-4-1|sonnet-4-5|haiku-4-5|opus-4-5|opus-4-6)/.test(request.body.model);
         const useVerbosity = /^claude-(opus-4-5|opus-4-6)/.test(request.body.model);
-        const noPrefillModel = /^claude-(opus-4-6)/.test(request.body.model);
+        const noPrefillModel = false; // Council fork: always allow prefill (stock: /^claude-(opus-4-6)/ blocked it)
         let fixThinkingPrefill = false;
         // Add custom stop sequences
         const stopSequences = [];
@@ -296,13 +296,15 @@ async function sendClaudeRequest(request, response) {
             betaHeaders.push('extended-cache-ttl-2025-04-11');
         }
 
-        if (isLimitedSampling) {
-            if (requestBody.top_p < 1) {
-                delete requestBody.temperature;
-            } else {
-                delete requestBody.top_p;
-            }
-        }
+        // Council fork: disabled limited sampling - stock ST force-deletes either
+        // temperature or top_p for newer Claude models, breaking preset tuning.
+        // if (isLimitedSampling) {
+        //     if (requestBody.top_p < 1) {
+        //         delete requestBody.temperature;
+        //     } else {
+        //         delete requestBody.top_p;
+        //     }
+        // }
 
         const reasoningEffort = request.body.reasoning_effort;
         const budgetTokens = calculateClaudeBudgetTokens(requestBody.max_tokens, reasoningEffort, requestBody.stream);
@@ -378,6 +380,123 @@ async function sendClaudeRequest(request, response) {
         }
     } catch (error) {
         console.error(color.red(`Error communicating with Claude: ${error}\n${divider}`));
+        if (!response.headersSent) {
+            return response.status(500).send({ error: true });
+        }
+    }
+}
+
+/**
+ * Sends a request to a custom Anthropic-compatible API endpoint.
+ * @param {express.Request} request Express request
+ * @param {express.Response} response Express response
+ */
+async function sendCustomAnthropicRequest(request, response) {
+    const apiUrl = request.body.custom_anthropic_url;
+    const apiKey = readSecret(request.user.directories, SECRET_KEYS.CUSTOM_ANTHROPIC);
+    const divider = '-'.repeat(process.stdout.columns);
+
+    if (!apiUrl) {
+        console.warn(color.red(`Custom Anthropic API URL is missing.\n${divider}`));
+        return response.status(400).send({ error: true });
+    }
+
+    try {
+        const controller = new AbortController();
+        request.socket.removeAllListeners('close');
+        request.socket.on('close', function () {
+            controller.abort();
+        });
+
+        const useSystemPrompt = Boolean(request.body.use_sysprompt);
+        const convertedPrompt = convertClaudeMessages(
+            request.body.messages,
+            request.body.assistant_prefill,
+            useSystemPrompt,
+            false, // tools not supported for custom
+            getPromptNames(request),
+        );
+
+        const requestBody = {
+            messages: convertedPrompt.messages,
+            model: request.body.model,
+            max_tokens: request.body.max_tokens,
+            stream: request.body.stream,
+        };
+
+        // Only include optional parameters if they have values
+        if (request.body.temperature !== undefined) {
+            requestBody.temperature = request.body.temperature;
+        }
+        if (request.body.top_p !== undefined) {
+            requestBody.top_p = request.body.top_p;
+        }
+        if (request.body.top_k !== undefined) {
+            requestBody.top_k = request.body.top_k;
+        }
+
+        if (useSystemPrompt && convertedPrompt.systemPrompt) {
+            requestBody.system = convertedPrompt.systemPrompt;
+        }
+
+        // Add stop sequences if provided
+        if (Array.isArray(request.body.stop) && request.body.stop.length > 0) {
+            requestBody.stop_sequences = request.body.stop;
+        }
+
+        const headers = {
+            'Content-Type': 'application/json',
+            'anthropic-version': '2023-06-01',
+        };
+
+        if (apiKey) {
+            headers['x-api-key'] = apiKey;
+        }
+
+        // Merge custom headers from user
+        mergeObjectWithYaml(headers, request.body.custom_anthropic_include_headers);
+
+        console.debug('Custom Anthropic request:', requestBody);
+        console.debug('Custom Anthropic URL:', apiUrl + '/messages');
+        console.debug('Custom Anthropic streaming:', request.body.stream);
+
+        const generateResponse = await fetch(apiUrl + '/messages', {
+            method: 'POST',
+            signal: controller.signal,
+            body: JSON.stringify(requestBody),
+            headers,
+        });
+
+        console.debug('Custom Anthropic response status:', generateResponse.status, generateResponse.statusText);
+
+        if (request.body.stream) {
+            // Check if response is OK before streaming
+            if (!generateResponse.ok) {
+                const errorText = await generateResponse.text();
+                console.warn(color.red(`Custom Anthropic streaming API returned error: ${generateResponse.status} ${generateResponse.statusText}\n${errorText}\n${divider}`));
+                return response.status(generateResponse.status).send({ error: true, message: errorText });
+            }
+            // Pipe remote SSE stream to Express response
+            console.debug('Custom Anthropic: Starting stream forwarding...');
+            forwardFetchResponse(generateResponse, response);
+        } else {
+            if (!generateResponse.ok) {
+                const generateResponseText = await generateResponse.text();
+                console.warn(color.red(`Custom Anthropic API returned error: ${generateResponse.status} ${generateResponse.statusText}\n${generateResponseText}\n${divider}`));
+                return response.status(generateResponse.status).send({ error: true, message: generateResponseText });
+            }
+
+            /** @type {any} */
+            const generateResponseJson = await generateResponse.json();
+            const responseText = generateResponseJson?.content?.[0]?.text || '';
+            console.debug('Custom Anthropic response:', generateResponseJson);
+
+            // Wrap it back to OAI format for frontend compatibility + save the original content
+            const reply = { choices: [{ 'message': { 'content': responseText } }], content: generateResponseJson.content };
+            return response.send(reply);
+        }
+    } catch (error) {
+        console.error(color.red(`Error communicating with Custom Anthropic API: ${error}\n${divider}`));
         if (!response.headersSent) {
             return response.status(500).send({ error: true });
         }
@@ -2040,6 +2159,7 @@ router.post('/generate', async function (request, response) {
             case CHAT_COMPLETION_SOURCES.CHUTES: return await sendChutesRequest(request, response);
             case CHAT_COMPLETION_SOURCES.ELECTRONHUB: return await sendElectronHubRequest(request, response);
             case CHAT_COMPLETION_SOURCES.AZURE_OPENAI: return await sendAzureOpenAIRequest(request, response);
+            case CHAT_COMPLETION_SOURCES.CUSTOM_ANTHROPIC: return await sendCustomAnthropicRequest(request, response);
         }
 
         let apiUrl;

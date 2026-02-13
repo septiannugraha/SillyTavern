@@ -136,7 +136,7 @@ const claude_max = 9000; // We have a proper tokenizer, so theoretically could b
 const claude_100k_max = 99000;
 const unlocked_max = max_2mil;
 const oai_max_temp = 2.0;
-const claude_max_temp = 1.0;
+const claude_max_temp = 2.0; // Council fork: allow temps >1.0 for creative presets (stock: 1.0)
 const mistral_max_temp = 1.5;
 const openrouter_website_model = 'OR_Website';
 const openai_max_stop_strings = 4;
@@ -197,6 +197,7 @@ export const chat_completion_sources = {
     AZURE_OPENAI: 'azure_openai',
     ZAI: 'zai',
     SILICONFLOW: 'siliconflow',
+    CUSTOM_ANTHROPIC: 'custom_anthropic',
 };
 
 const character_names_behavior = {
@@ -260,6 +261,8 @@ const sensitiveFields = [
     'custom_include_body',
     'custom_exclude_body',
     'custom_include_headers',
+    'custom_anthropic_url',
+    'custom_anthropic_include_headers',
     'vertexai_region',
     'vertexai_express_project_id',
     'azure_base_url',
@@ -316,6 +319,9 @@ export const settingsToUpdate = {
     custom_exclude_body: ['#custom_exclude_body', 'custom_exclude_body', false, true],
     custom_include_headers: ['#custom_include_headers', 'custom_include_headers', false, true],
     custom_prompt_post_processing: ['#custom_prompt_post_processing', 'custom_prompt_post_processing', false, true],
+    custom_anthropic_model: ['#custom_anthropic_model_id', 'custom_anthropic_model', false, true],
+    custom_anthropic_url: ['#custom_anthropic_api_url_text', 'custom_anthropic_url', false, true],
+    custom_anthropic_include_headers: ['#custom_anthropic_include_headers', 'custom_anthropic_include_headers', false, true],
     google_model: ['#model_google_select', 'google_model', false, true],
     vertexai_model: ['#model_vertexai_select', 'vertexai_model', false, true],
     zai_model: ['#model_zai_select', 'zai_model', false, true],
@@ -430,6 +436,9 @@ const default_settings = {
     custom_include_body: '',
     custom_exclude_body: '',
     custom_include_headers: '',
+    custom_anthropic_model: '',
+    custom_anthropic_url: '',
+    custom_anthropic_include_headers: '',
     openrouter_model: openrouter_website_model,
     openrouter_use_fallback: false,
     openrouter_group_models: false,
@@ -1650,6 +1659,8 @@ export function getChatCompletionModel(settings = null) {
             return settings.azure_openai_model;
         case chat_completion_sources.ZAI:
             return settings.zai_model;
+        case chat_completion_sources.CUSTOM_ANTHROPIC:
+            return settings.custom_anthropic_model;
         default:
             console.error(`Unknown chat completion source: ${source}`);
             return '';
@@ -2659,6 +2670,11 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.custom_include_headers = settings.custom_include_headers;
     }
 
+    if (settings.chat_completion_source === chat_completion_sources.CUSTOM_ANTHROPIC) {
+        generate_data.custom_anthropic_url = settings.custom_anthropic_url;
+        generate_data.custom_anthropic_include_headers = settings.custom_anthropic_include_headers;
+    }
+
     if (settings.chat_completion_source === chat_completion_sources.COHERE) {
         // Clamp to 0.01 -> 0.99
         generate_data.top_p = Math.min(Math.max(Number(settings.top_p_openai), 0.01), 0.99);
@@ -2906,7 +2922,7 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
     const chat_completion_source = chatCompletionSource ?? oai_settings.chat_completion_source;
     const show_thoughts = overrideShowThoughts ?? oai_settings.show_thoughts;
 
-    if (chat_completion_source === chat_completion_sources.CLAUDE) {
+    if ([chat_completion_sources.CLAUDE, chat_completion_sources.CUSTOM_ANTHROPIC].includes(chat_completion_source)) {
         if (show_thoughts) {
             state.reasoning += data?.delta?.thinking || '';
         }
@@ -4128,6 +4144,12 @@ async function getStatusOpen() {
         return resultCheckStatus();
     }
 
+    if (oai_settings.chat_completion_source === chat_completion_sources.CUSTOM_ANTHROPIC && !isValidUrl(oai_settings.custom_anthropic_url)) {
+        console.debug('Invalid endpoint URL of Custom Anthropic API:', oai_settings.custom_anthropic_url);
+        setOnlineStatus(t`Invalid endpoint URL. Requests may fail.`);
+        return resultCheckStatus();
+    }
+
     let data = {
         reverse_proxy: oai_settings.reverse_proxy,
         proxy_password: oai_settings.proxy_password,
@@ -4161,7 +4183,7 @@ async function getStatusOpen() {
         data.azure_api_version = oai_settings.azure_api_version;
     }
 
-    const canBypass = (oai_settings.chat_completion_source === chat_completion_sources.OPENAI && oai_settings.bypass_status_check) || oai_settings.chat_completion_source === chat_completion_sources.CUSTOM;
+    const canBypass = (oai_settings.chat_completion_source === chat_completion_sources.OPENAI && oai_settings.bypass_status_check) || oai_settings.chat_completion_source === chat_completion_sources.CUSTOM || oai_settings.chat_completion_source === chat_completion_sources.CUSTOM_ANTHROPIC;
     if (canBypass) {
         setOnlineStatus(t`Status check bypassed`);
     }
@@ -5627,6 +5649,7 @@ async function onConnectButtonClick(e) {
         [chat_completion_sources.ZAI]: { key: SECRET_KEYS.ZAI, selector: '#api_key_zai', proxy: true },
         [chat_completion_sources.CHUTES]: { key: SECRET_KEYS.CHUTES, selector: '#api_key_chutes', proxy: false },
         [chat_completion_sources.POLLINATIONS]: { key: SECRET_KEYS.POLLINATIONS, selector: '#api_key_pollinations', proxy: false },
+        [chat_completion_sources.CUSTOM_ANTHROPIC]: { key: SECRET_KEYS.CUSTOM_ANTHROPIC, selector: '#api_key_custom_anthropic', proxy: false, keyless: true },
     };
 
     // Vertex AI Express version - use API key
@@ -6631,6 +6654,21 @@ export function initOpenAI() {
     $('#custom_prompt_post_processing').on('change', function () {
         oai_settings.custom_prompt_post_processing = String($(this).val());
         updateFeatureSupportFlags();
+        saveSettingsDebounced();
+    });
+
+    $('#custom_anthropic_api_url_text').on('input', function () {
+        oai_settings.custom_anthropic_url = String($(this).val());
+        saveSettingsDebounced();
+    });
+
+    $('#custom_anthropic_model_id').on('input', function () {
+        oai_settings.custom_anthropic_model = String($(this).val());
+        saveSettingsDebounced();
+    });
+
+    $('#custom_anthropic_include_headers').on('input', function () {
+        oai_settings.custom_anthropic_include_headers = String($(this).val());
         saveSettingsDebounced();
     });
 
